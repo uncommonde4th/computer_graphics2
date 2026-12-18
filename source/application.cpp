@@ -1,11 +1,10 @@
 #include "application.hpp"
-#include "glm/ext/vector_float3.hpp"
-#include "glm/ext/vector_float4.hpp"
-#include "glm/trigonometric.hpp"
 #include "graphics_internal.hpp"
 
 #include <imgui.h>
+#include <algorithm>
 #include <array>
+#include <bit>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -409,16 +408,25 @@ bool loadTexture(const std::string& path, Texture& texture) {
   }
 
   // Изображение с цветом (sRGB), память в VRAM
+  constexpr VkFormat format = VK_FORMAT_R8G8B8A8_SRGB;
+  VkFormatProperties properties{};
+  vkGetPhysicalDeviceFormatProperties(context.physical_device, format, &properties);
+  constexpr VkFormatFeatureFlags blitFeatures = VK_FORMAT_FEATURE_BLIT_SRC_BIT |
+      VK_FORMAT_FEATURE_BLIT_DST_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
+  const uint32_t mipLevels = (properties.optimalTilingFeatures & blitFeatures) == blitFeatures
+      ? std::bit_width(uint32_t(std::max(width, height))) : 1u;
+
   VkImageCreateInfo imageInfo{
       .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
       .imageType = VK_IMAGE_TYPE_2D,
-      .format = VK_FORMAT_R8G8B8A8_SRGB,
+      .format = format,
       .extent = {uint32_t(width), uint32_t(height), 1},
-      .mipLevels = 1,
+      .mipLevels = mipLevels,
       .arrayLayers = 1,
       .samples = VK_SAMPLE_COUNT_1_BIT,
       .tiling = VK_IMAGE_TILING_OPTIMAL,
-      .usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+      .usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
+               (mipLevels > 1 ? VK_IMAGE_USAGE_TRANSFER_SRC_BIT : 0u),
       .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
       .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
   };
@@ -438,7 +446,7 @@ bool loadTexture(const std::string& path, Texture& texture) {
   VkImageSubresourceRange subresourceRange{
       .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
       .baseMipLevel = 0,
-      .levelCount = 1,
+      .levelCount = mipLevels,
       .baseArrayLayer = 0,
       .layerCount = 1,
   };
@@ -474,6 +482,32 @@ bool loadTexture(const std::string& path, Texture& texture) {
   vkCmdCopyBufferToImage(commandBuffer, stagingBuffer, texture.image,
                          VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copyRegion);
 
+  // Каждый готовый уровень служит источником для следующего.
+  VkImageMemoryBarrier toSource = toTransfer;
+  toSource.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+  toSource.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+  toSource.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+  toSource.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+  toSource.subresourceRange.levelCount = 1;
+  for (uint32_t level = 1; level < mipLevels; ++level) {
+    toSource.subresourceRange.baseMipLevel = level - 1;
+    vkCmdPipelineBarrier(commandBuffer, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                         VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0,
+                         nullptr, 1, &toSource);
+    const int nextWidth = std::max(1, width / 2);
+    const int nextHeight = std::max(1, height / 2);
+    VkImageBlit blit{
+        .srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, level - 1, 0, 1},
+        .srcOffsets = {{0, 0, 0}, {width, height, 1}},
+        .dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, level, 0, 1},
+        .dstOffsets = {{0, 0, 0}, {nextWidth, nextHeight, 1}},
+    };
+    vkCmdBlitImage(commandBuffer, texture.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                   texture.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit, VK_FILTER_LINEAR);
+    width = nextWidth;
+    height = nextHeight;
+  }
+
   // изображение можно читать из шейдера
   VkImageMemoryBarrier toShaderRead{
       .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
@@ -487,6 +521,17 @@ bool loadTexture(const std::string& path, Texture& texture) {
       .subresourceRange = subresourceRange,
   };
 
+  if (mipLevels > 1) {
+    VkImageMemoryBarrier previousLevels = toShaderRead;
+    previousLevels.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+    previousLevels.srcAccessMask |= VK_ACCESS_TRANSFER_READ_BIT;
+    previousLevels.subresourceRange.levelCount = mipLevels - 1;
+    vkCmdPipelineBarrier(commandBuffer, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                         VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, nullptr,
+                         0, nullptr, 1, &previousLevels);
+  }
+  toShaderRead.subresourceRange.baseMipLevel = mipLevels - 1;
+  toShaderRead.subresourceRange.levelCount = 1;
   vkCmdPipelineBarrier(commandBuffer, VK_PIPELINE_STAGE_TRANSFER_BIT,
                        VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, nullptr, 0,
                        nullptr, 1, &toShaderRead);
@@ -499,7 +544,7 @@ bool loadTexture(const std::string& path, Texture& texture) {
       .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
       .image = texture.image,
       .viewType = VK_IMAGE_VIEW_TYPE_2D,
-      .format = VK_FORMAT_R8G8B8A8_SRGB,
+      .format = format,
       .subresourceRange = subresourceRange,
   };
 
@@ -842,7 +887,7 @@ bool initialize() {
   samplerInfo.addressModeU = VK_SAMPLER_ADDRESS_MODE_REPEAT;
   samplerInfo.addressModeV = VK_SAMPLER_ADDRESS_MODE_REPEAT;
   samplerInfo.addressModeW = VK_SAMPLER_ADDRESS_MODE_REPEAT;
-  samplerInfo.maxLod = 1.0f;
+  samplerInfo.maxLod = VK_LOD_CLAMP_NONE;
   samplerInfo.borderColor = VK_BORDER_COLOR_INT_OPAQUE_BLACK;
 
   if (vkCreateSampler(context.device, &samplerInfo, nullptr, &sampler) !=
@@ -1723,7 +1768,7 @@ void render(const graphics::internal::FrameData& fd) {
   scene.viewProjection = projection * view;
   scene.cameraPosition = glm::vec4(cameraPosition, 1.0f);
   scene.ambient = glm::vec4(ambientColor, ambientIntensity);
-  scene.sunDirection = glm::vec4(sunDirection, 0.0f);
+  scene.sunDirection = glm::vec4(sunDir, 0.0f);
   scene.sunColor = glm::vec4(sunColor, sunIntensity);
   scene.counts = glm::ivec4(int(pointLights.size()), int(spotLights.size()),
                             drawSpotShadow ? 1 : 0, 0);

@@ -98,10 +98,6 @@ vec3 blinnPhong(vec3 normal, vec3 viewDir, vec3 lightDir, vec3 radiance,
   return radiance * (albedo * diffuse + object.specular.rgb * specular);
 }
 
-float hash(vec2 p) {
-  return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453);
-}
-
 void main() {
   // Маркеры источников и конусы рисуются постоянным цветом, без освещения и без текстуры
   if (object.specular.w == 0.0) {
@@ -126,15 +122,14 @@ void main() {
     vec2 fisheyeCoord = 0.5 + centered * (1.0 + k * dot(centered, centered));
     vec3 fisheye = texture(albedoTexture, fisheyeCoord).rgb;
 
-    // 3) Матовое стекло: несколько выборок вокруг точки со случайными смещениями,
+    // 3) Матовое стекло: несколько выборок вокруг точки с фиксированными смещениями,
     //    радиус разброса пульсирует со временем
     float radius = 0.02 + 0.015 * sin(t * 1.3);
+    const vec2 offsets[4] = vec2[](vec2(-0.8, -0.3), vec2(0.3, -0.8),
+                                   vec2(0.8, 0.3), vec2(-0.3, 0.8));
     vec3 frosted = vec3(0.0);
     for (int i = 0; i < 4; ++i) {
-      vec2 seed = fragTexCoord * 512.0 + float(i) * 17.0;
-      vec2 offset = vec2(hash(seed), hash(seed + 7.3)) - 0.5;
-      frosted +=
-          texture(albedoTexture, fragTexCoord + offset * radius * 2.0).rgb;
+      frosted += texture(albedoTexture, fragTexCoord + offsets[i] * radius).rgb;
     }
     frosted *= 0.25;
 
