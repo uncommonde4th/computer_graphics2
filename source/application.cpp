@@ -41,6 +41,8 @@ struct SceneUniform {
   glm::vec4 sunDirection;
   glm::vec4 sunColor;
   glm::ivec4 counts;
+  glm::mat4 sunViewProjection;
+  glm::mat4 spotViewProjection;
 };
 
 struct PointLight {
@@ -169,6 +171,30 @@ size_t modelStride = 0;
 
 VkSampler sampler = VK_NULL_HANDLE;
 VkCommandPool transferCommandPool = VK_NULL_HANDLE;
+
+// Карты теней: изображение глубины, которое рисуется с точки зрения источника света
+struct ShadowMap {
+  VkImage image = VK_NULL_HANDLE;
+  VmaAllocation allocation = nullptr;
+  VkImageView view = VK_NULL_HANDLE;
+};
+
+// Матрица света для карты теней лежит в push константах вершинного шейдера
+// (после 8 байт фрагментных констант, выравнивание mat4 - 16 байт)
+constexpr uint32_t shadowMatrixOffset = 16;
+
+ShadowMap sunShadow;
+ShadowMap spotShadow;
+uint32_t shadowMapSize;
+VkFormat shadowFormat = VK_FORMAT_UNDEFINED;
+VkSampler shadowSampler = VK_NULL_HANDLE;
+VkPipeline shadowPipeline = VK_NULL_HANDLE;
+VkShaderModule shadowVertexShader = VK_NULL_HANDLE;
+
+float shadowExtent;
+float shadowDepthBias;
+float shadowSlopeBias;
+bool spotShadowEnabled;
 
 size_t pointMarkerIndex(size_t i) {
   return renderObjects.size() + i;
@@ -536,6 +562,99 @@ void generateBoxGeometry() {
   }
 }
 
+// Создает карту теней: изображение глубины, в которое можно рисовать и из которого можно читать
+bool createShadowMap(ShadowMap& map) {
+  auto& context = graphics::internal::context;
+
+  VkImageCreateInfo imageInfo{
+      .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+      .imageType = VK_IMAGE_TYPE_2D,
+      .format = shadowFormat,
+      .extent = {shadowMapSize, shadowMapSize, 1},
+      .mipLevels = 1,
+      .arrayLayers = 1,
+      .samples = VK_SAMPLE_COUNT_1_BIT,
+      .tiling = VK_IMAGE_TILING_OPTIMAL,
+      .usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT |
+               VK_IMAGE_USAGE_SAMPLED_BIT,
+      .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+      .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+  };
+
+  VmaAllocationCreateInfo allocationInfo{
+      .usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE,
+  };
+
+  if (vmaCreateImage(context.allocator, &imageInfo, &allocationInfo, &map.image,
+                     &map.allocation, nullptr) != VK_SUCCESS) {
+    return false;
+  }
+
+  VkImageViewCreateInfo viewInfo{
+      .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+      .image = map.image,
+      .viewType = VK_IMAGE_VIEW_TYPE_2D,
+      .format = shadowFormat,
+      .subresourceRange = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1},
+  };
+
+  return vkCreateImageView(context.device, &viewInfo, nullptr, &map.view) ==
+         VK_SUCCESS;
+}
+
+// Выбирает формат глубины, создает карты теней и сэмплер с сравнением глубины
+bool createShadowResources() {
+  auto& context = graphics::internal::context;
+
+  const VkFormat candidates[] = {VK_FORMAT_D32_SFLOAT, VK_FORMAT_D16_UNORM};
+  const VkFormatFeatureFlags required =
+      VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT |
+      VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT |
+      VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
+
+  for (VkFormat candidate : candidates) {
+    VkFormatProperties properties{};
+    vkGetPhysicalDeviceFormatProperties(context.physical_device, candidate,
+                                        &properties);
+    if ((properties.optimalTilingFeatures & required) == required) {
+      shadowFormat = candidate;
+      break;
+    }
+  }
+
+  if (shadowFormat == VK_FORMAT_UNDEFINED) {
+    std::cerr << "Не найден подходящий формат глубины для карты теней\n";
+    return false;
+  }
+
+  if (!createShadowMap(sunShadow) || !createShadowMap(spotShadow)) {
+    std::cerr << "Не удалось создать карту теней\n";
+    return false;
+  }
+
+  // Сэмплер с включенным сравнением глубины: оператор "меньше чем".
+  // Вне карты теней (рамка) значение 1.0 (самая дальняя глубина), то есть там света.
+  VkSamplerCreateInfo samplerInfo{};
+  samplerInfo.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
+  samplerInfo.magFilter = VK_FILTER_LINEAR;
+  samplerInfo.minFilter = VK_FILTER_LINEAR;
+  samplerInfo.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
+  samplerInfo.addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER;
+  samplerInfo.addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER;
+  samplerInfo.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+  samplerInfo.compareEnable = VK_TRUE;
+  samplerInfo.compareOp = VK_COMPARE_OP_LESS;
+  samplerInfo.borderColor = VK_BORDER_COLOR_FLOAT_OPAQUE_WHITE;
+
+  if (vkCreateSampler(context.device, &samplerInfo, nullptr, &shadowSampler) !=
+      VK_SUCCESS) {
+    std::cerr << "Не удалось создать sampler теней\n";
+    return false;
+  }
+
+  return true;
+}
+
 bool initialize() {
   auto& context = graphics::internal::context;
 
@@ -553,6 +672,12 @@ bool initialize() {
   sunIntensity = 0.5f;
 
   maxLights = 16;
+
+  shadowMapSize = 2048;
+  shadowExtent = 8.0f;
+  shadowDepthBias = 1.5f;
+  shadowSlopeBias = 2.0f;
+  spotShadowEnabled = true;
   showLightVisualizations = true;
 
   pointLights.push_back({
@@ -726,7 +851,11 @@ bool initialize() {
     return false;
   }
 
-  VkDescriptorSetLayoutBinding sceneBindings[3]{
+  if (!createShadowResources()) {
+    return false;
+  }
+
+  VkDescriptorSetLayoutBinding sceneBindings[5]{
       {.binding = 0,
        .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
        .descriptorCount = 1,
@@ -743,11 +872,23 @@ bool initialize() {
           .descriptorCount = 1,
           .stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT,
       },
+      {
+          .binding = 3,
+          .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+          .descriptorCount = 1,
+          .stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT,
+      },
+      {
+          .binding = 4,
+          .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+          .descriptorCount = 1,
+          .stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT,
+      },
   };
 
   VkDescriptorSetLayoutCreateInfo sceneLayoutInfo{
       .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
-      .bindingCount = 3,
+      .bindingCount = 5,
       .pBindings = sceneBindings,
   };
 
@@ -803,7 +944,7 @@ bool initialize() {
       },
       {
           .type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-          .descriptorCount = textureCount,
+          .descriptorCount = textureCount + 2,
       },
   };
 
@@ -852,7 +993,20 @@ bool initialize() {
       .range = VK_WHOLE_SIZE,
   };
 
-  VkWriteDescriptorSet sceneWrites[3]{
+  // Карты теней читаются в шейдере в этом layout
+  VkDescriptorImageInfo sunShadowInfo{
+      .sampler = shadowSampler,
+      .imageView = sunShadow.view,
+      .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+  };
+
+  VkDescriptorImageInfo spotShadowInfo{
+      .sampler = shadowSampler,
+      .imageView = spotShadow.view,
+      .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+  };
+
+  VkWriteDescriptorSet sceneWrites[5]{
       {
           .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
           .dstSet = sceneDescriptorSet,
@@ -877,9 +1031,25 @@ bool initialize() {
           .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
           .pBufferInfo = &spotLightBufferInfo,
       },
+      {
+          .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+          .dstSet = sceneDescriptorSet,
+          .dstBinding = 3,
+          .descriptorCount = 1,
+          .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+          .pImageInfo = &sunShadowInfo,
+      },
+      {
+          .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+          .dstSet = sceneDescriptorSet,
+          .dstBinding = 4,
+          .descriptorCount = 1,
+          .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+          .pImageInfo = &spotShadowInfo,
+      },
   };
 
-  vkUpdateDescriptorSets(context.device, 3, sceneWrites, 0, nullptr);
+  vkUpdateDescriptorSets(context.device, 5, sceneWrites, 0, nullptr);
 
   // Descriptor set каждого материала, один и тот же динамический буфер, своя текстура
   for (Texture& texture : textures) {
@@ -933,11 +1103,19 @@ bool initialize() {
 
   VkDescriptorSetLayout setLayouts[2] = {sceneSetLayout, materialSetLayout};
 
-  // Push константы, нужны только фрагментному шейдеру
-  VkPushConstantRange pushRange{
-      .stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT,
-      .offset = 0,
-      .size = sizeof(PushConstants),
+  // Push константы: фрагментному шейдеру (нетривиальное сэмплирование) и
+  // вершинному шейдеру теней (матрица света)
+  VkPushConstantRange pushRanges[2]{
+      {
+          .stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT,
+          .offset = 0,
+          .size = sizeof(PushConstants),
+      },
+      {
+          .stageFlags = VK_SHADER_STAGE_VERTEX_BIT,
+          .offset = shadowMatrixOffset,
+          .size = sizeof(glm::mat4),
+      },
   };
 
   // Набор ресурсов для pipeline
@@ -945,8 +1123,8 @@ bool initialize() {
       .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
       .setLayoutCount = 2,
       .pSetLayouts = setLayouts,
-      .pushConstantRangeCount = 1,
-      .pPushConstantRanges = &pushRange,
+      .pushConstantRangeCount = 2,
+      .pPushConstantRanges = pushRanges,
   };
 
   if (vkCreatePipelineLayout(context.device, &layoutInfo, nullptr,
@@ -1097,6 +1275,63 @@ bool initialize() {
     return false;
   }
 
+  // Pipeline карты теней: только вершинный шейдер, рисуем только глубину.
+  // Динамический рендеринг: вместо render pass указывается формат вложения глубины.
+  shadowVertexShader = loadShaderModule("shaders/shadow.vert.spv");
+  if (shadowVertexShader == VK_NULL_HANDLE) {
+    std::cerr << "Не удалось загрузить вершинный шейдер теней\n";
+    return false;
+  }
+
+  VkPipelineShaderStageCreateInfo shadowStage{};
+  shadowStage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+  shadowStage.stage = VK_SHADER_STAGE_VERTEX_BIT;
+  shadowStage.module = shadowVertexShader;
+  shadowStage.pName = "main";
+
+  // Шейдеру теней нужна только позиция вершины
+  VkPipelineVertexInputStateCreateInfo shadowVertexInput = vertexInputInfo;
+  shadowVertexInput.vertexAttributeDescriptionCount = 1;
+
+  // Сдвиг глубины (depth bias) задается динамически
+  VkPipelineRasterizationStateCreateInfo shadowRaster = rasterInfo;
+  shadowRaster.depthBiasEnable = VK_TRUE;
+
+  // Цветовых вложений нет
+  VkPipelineColorBlendStateCreateInfo shadowBlend{};
+  shadowBlend.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO;
+
+  const VkDynamicState shadowDynamicStates[] = {VK_DYNAMIC_STATE_VIEWPORT,
+                                                VK_DYNAMIC_STATE_SCISSOR,
+                                                VK_DYNAMIC_STATE_DEPTH_BIAS};
+
+  VkPipelineDynamicStateCreateInfo shadowDynamic{};
+  shadowDynamic.sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO;
+  shadowDynamic.dynamicStateCount = 3;
+  shadowDynamic.pDynamicStates = shadowDynamicStates;
+
+  VkPipelineRenderingCreateInfo shadowRenderingInfo{
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO,
+      .depthAttachmentFormat = shadowFormat,
+  };
+
+  VkGraphicsPipelineCreateInfo shadowPipelineInfo = pipelineInfo;
+  shadowPipelineInfo.pNext = &shadowRenderingInfo;
+  shadowPipelineInfo.stageCount = 1;
+  shadowPipelineInfo.pStages = &shadowStage;
+  shadowPipelineInfo.pVertexInputState = &shadowVertexInput;
+  shadowPipelineInfo.pRasterizationState = &shadowRaster;
+  shadowPipelineInfo.pColorBlendState = &shadowBlend;
+  shadowPipelineInfo.pDynamicState = &shadowDynamic;
+  shadowPipelineInfo.renderPass = VK_NULL_HANDLE;
+
+  if (vkCreateGraphicsPipelines(context.device, VK_NULL_HANDLE, 1,
+                                &shadowPipelineInfo, nullptr,
+                                &shadowPipeline) != VK_SUCCESS) {
+    std::cerr << "Не удалось создать pipeline карты теней\n";
+    return false;
+  }
+
   return true;
 }
 
@@ -1142,6 +1377,15 @@ void shutdown() {
 
   vkDestroyShaderModule(context.device, vertexShader, nullptr);
   vkDestroyShaderModule(context.device, fragmentShader, nullptr);
+
+  vkDestroyPipeline(context.device, shadowPipeline, nullptr);
+  vkDestroyShaderModule(context.device, shadowVertexShader, nullptr);
+  vkDestroySampler(context.device, shadowSampler, nullptr);
+
+  for (ShadowMap* map : {&sunShadow, &spotShadow}) {
+    vkDestroyImageView(context.device, map->view, nullptr);
+    vmaDestroyImage(context.allocator, map->image, map->allocation);
+  }
 
   vkDestroyCommandPool(context.device, transferCommandPool, nullptr);
 }
@@ -1263,6 +1507,17 @@ void update([[maybe_unused]] double time) {
 
   ImGui::End();
 
+  // Тени
+
+  ImGui::Begin("Shadows");
+
+  ImGui::SliderFloat("Sun shadow half extent", &shadowExtent, 1.0f, 50.0f);
+  ImGui::SliderFloat("Depth bias (constant)", &shadowDepthBias, 0.0f, 10.0f);
+  ImGui::SliderFloat("Depth bias (slope)", &shadowSlopeBias, 0.0f, 10.0f);
+  ImGui::Checkbox("Spot light 0 casts shadow", &spotShadowEnabled);
+
+  ImGui::End();
+
   // Объекты
 
   ImGui::Begin("Objects");
@@ -1310,6 +1565,108 @@ void update([[maybe_unused]] double time) {
   ImGui::End();
 }
 
+// Нормализует направление, для нулевого вектора возвращает запасное
+glm::vec3 directionOr(const glm::vec3& value, const glm::vec3& fallback) {
+  const float length = glm::length(value);
+  return length > 0.0001f ? value / length : fallback;
+}
+
+// Вектор "вверх" для lookAt, не параллельный направлению
+glm::vec3 shadowUp(const glm::vec3& direction) {
+  return std::abs(direction.y) > 0.99f ? glm::vec3(0.0f, 0.0f, 1.0f)
+                                       : glm::vec3(0.0f, 1.0f, 0.0f);
+}
+
+// Рисует сцену в карту теней (динамический рендеринг, без render pass и framebuffer).
+// Если drawGeometry == false, карта только очищается: так изображение всегда
+// оказывается в layout для чтения, а тени просто нет.
+void drawShadowMap(VkCommandBuffer commandBuffer, const ShadowMap& map,
+                   const glm::mat4& lightViewProjection, bool drawGeometry) {
+  // Перед рисованием: изображение -> layout для записи глубины
+  VkImageMemoryBarrier toDepth{
+      .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+      .srcAccessMask = 0,
+      .dstAccessMask = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+      .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+      .newLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+      .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+      .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+      .image = map.image,
+      .subresourceRange = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1},
+  };
+
+  const VkPipelineStageFlags depthStages =
+      VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT |
+      VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
+
+  vkCmdPipelineBarrier(commandBuffer, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                       depthStages, 0, 0, nullptr, 0, nullptr, 1, &toDepth);
+
+  // Вложение глубины: очищаем в начале, сохраняем в конце
+  VkRenderingAttachmentInfo depthAttachment{
+      .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+      .imageView = map.view,
+      .imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+      .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
+      .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+  };
+  depthAttachment.clearValue.depthStencil = {1.0f, 0};
+
+  VkRenderingInfo renderingInfo{
+      .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+      .renderArea = {{0, 0}, {shadowMapSize, shadowMapSize}},
+      .layerCount = 1,
+      .pDepthAttachment = &depthAttachment,
+  };
+
+  vkCmdBeginRendering(commandBuffer, &renderingInfo);
+
+  if (drawGeometry) {
+    const VkViewport viewport{
+        0.0f, 0.0f, float(shadowMapSize), float(shadowMapSize), 0.0f, 1.0f};
+    const VkRect2D scissor{{0, 0}, {shadowMapSize, shadowMapSize}};
+
+    vkCmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                      shadowPipeline);
+    vkCmdSetViewport(commandBuffer, 0, 1, &viewport);
+    vkCmdSetScissor(commandBuffer, 0, 1, &scissor);
+    vkCmdSetDepthBias(commandBuffer, shadowDepthBias, 0.0f, shadowSlopeBias);
+
+    vkCmdPushConstants(commandBuffer, pipelineLayout,
+                       VK_SHADER_STAGE_VERTEX_BIT, shadowMatrixOffset,
+                       sizeof(lightViewProjection), &lightViewProjection);
+
+    const VkDeviceSize vertexBufferOffset = 0;
+    vkCmdBindVertexBuffers(commandBuffer, 0, 1, &vertexBuffer,
+                           &vertexBufferOffset);
+    vkCmdBindIndexBuffer(commandBuffer, indexBuffer, 0, VK_INDEX_TYPE_UINT32);
+
+    // Тень отбрасывают только объекты сцены (маркеры источников и конусы нет).
+    // Материал здесь не важен, но набор дескрипторов с динамическим буфером нужен.
+    for (size_t i = 0; i < renderObjects.size(); ++i) {
+      const uint32_t dynamicOffset = uint32_t(i * modelStride);
+      vkCmdBindDescriptorSets(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                              pipelineLayout, 1, 1, &textures[0].descriptorSet,
+                              1, &dynamicOffset);
+      vkCmdDrawIndexed(commandBuffer, static_cast<uint32_t>(indices.size()), 1,
+                       0, 0, 0);
+    }
+  }
+
+  vkCmdEndRendering(commandBuffer);
+
+  // После рисования: изображение -> layout для чтения из фрагментного шейдера
+  VkImageMemoryBarrier toRead = toDepth;
+  toRead.srcAccessMask = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+  toRead.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+  toRead.oldLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+  toRead.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+
+  vkCmdPipelineBarrier(commandBuffer, depthStages,
+                       VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, nullptr, 0,
+                       nullptr, 1, &toRead);
+}
+
 // Запись команд для видеокарты (каждый кадр)
 void render(const graphics::internal::FrameData& fd) {
   auto& context = graphics::internal::context;
@@ -1336,14 +1693,42 @@ void render(const graphics::internal::FrameData& fd) {
 
   projection[1][1] *= -1.0f;
 
+  // Тень от направленного источника (солнца): ортографическая проекция,
+  // ориентация задается lookAt. Центр сцены в начале координат.
+  const glm::vec3 sunDir =
+      directionOr(sunDirection, glm::vec3(0.0f, -1.0f, 0.0f));
+  const glm::vec3 shadowCenter(0.0f);
+  const glm::mat4 sunView = glm::lookAt(shadowCenter - sunDir * 20.0f,
+                                        shadowCenter, shadowUp(sunDir));
+  const glm::mat4 sunProjection = glm::ortho(
+      -shadowExtent, shadowExtent, -shadowExtent, shadowExtent, 0.1f, 40.0f);
+  const glm::mat4 sunViewProjection = sunProjection * sunView;
+
+  // Дополнительное задание: тень от первого прожектора (перспективная проекция)
+  const bool drawSpotShadow = spotShadowEnabled && !spotLights.empty();
+  glm::mat4 spotViewProjection(1.0f);
+  if (drawSpotShadow) {
+    const SpotLight& spot = spotLights[0];
+    const glm::vec3 spotPosition(spot.position);
+    const glm::vec3 spotDir =
+        directionOr(glm::vec3(spot.direction), glm::vec3(0.0f, -1.0f, 0.0f));
+    const float halfAngle = glm::clamp(spot.cone.y, 1.0f, 85.0f);
+
+    spotViewProjection =
+        glm::perspective(glm::radians(2.0f * halfAngle), 1.0f, 0.1f, 40.0f) *
+        glm::lookAt(spotPosition, spotPosition + spotDir, shadowUp(spotDir));
+  }
+
   SceneUniform scene{};
   scene.viewProjection = projection * view;
   scene.cameraPosition = glm::vec4(cameraPosition, 1.0f);
   scene.ambient = glm::vec4(ambientColor, ambientIntensity);
   scene.sunDirection = glm::vec4(sunDirection, 0.0f);
   scene.sunColor = glm::vec4(sunColor, sunIntensity);
-  scene.counts =
-      glm::ivec4(int(pointLights.size()), int(spotLights.size()), 0, 0);
+  scene.counts = glm::ivec4(int(pointLights.size()), int(spotLights.size()),
+                            drawSpotShadow ? 1 : 0, 0);
+  scene.sunViewProjection = sunViewProjection;
+  scene.spotViewProjection = spotViewProjection;
 
   memcpy(sceneBufferMemory, &scene, sizeof(scene));
   vmaFlushAllocation(context.allocator, sceneBufferAllocation, 0,
@@ -1507,6 +1892,11 @@ void render(const graphics::internal::FrameData& fd) {
   beginInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
 
   vkBeginCommandBuffer(fd.command_buffer, &beginInfo);
+
+  // Карты теней рисуются до основного render pass
+  drawShadowMap(fd.command_buffer, sunShadow, sunViewProjection, true);
+  drawShadowMap(fd.command_buffer, spotShadow, spotViewProjection,
+                drawSpotShadow);
 
   VkClearValue clearValues[2]{};
   clearValues[0].color = {{0.01f, 0.01f, 0.01f, 1.0f}};

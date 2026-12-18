@@ -59,6 +59,7 @@ FetchContent_Declare(
 	GIT_REPOSITORY https://github.com/nothings/stb.git
 	GIT_TAG master
 	GIT_SHALLOW TRUE
+	UPDATE_DISCONNECTED TRUE
 )
 
 find_package(Vulkan REQUIRED)
@@ -121,6 +122,7 @@ if(GLSLC_FOUND)
 
 	compile_shader(basic.vert)
 	compile_shader(basic.frag)
+	compile_shader(shadow.vert)
 
 	add_custom_target(shaders DEPENDS ${_SHADER_BINARIES})
 	add_dependencies(${PROJECT_NAME} shaders)

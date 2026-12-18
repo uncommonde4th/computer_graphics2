@@ -11,7 +11,10 @@ layout(set = 0, binding = 0) uniform SceneData {
   vec4 ambient;
   vec4 sunDirection;
   vec4 sunColor;
-  ivec4 counts;
+  ivec4
+      counts;  // x - точечные, y - прожекторные, z - тень от прожектора 0 включена
+  mat4 sunViewProjection;
+  mat4 spotViewProjection;
 }
 scene;
 
